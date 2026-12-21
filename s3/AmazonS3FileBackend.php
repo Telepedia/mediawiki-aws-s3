@@ -25,10 +25,10 @@ if ( !class_exists( "\\Aws\\S3\\S3Client" ) ) {
 	require_once __DIR__ . '/../vendor/autoload.php';
 }
 
+use Aws\CommandPool;
+use Aws\ResultInterface;
 use Aws\S3\Exception\S3Exception;
 use Aws\S3\S3Client;
-use GuzzleHttp\Promise\PromiseInterface;
-use GuzzleHttp\Promise\Utils as PromiseUtils;
 use MediaWiki\MediaWikiServices;
 use Psr\Log\LogLevel;
 
@@ -82,17 +82,10 @@ class AmazonS3FileBackend extends FileBackendStore {
 	protected const MAX_S3_OBJECT_NAME_LENGTH = 1024;
 
 	/**
-	 * @TELEPEDIA CHANGE
-	 * How long the results of HEAD requests are kept in statCache
-	 * S3 head requests are notoriously slow
+	 * How long the results of HEAD requests are kept in statCache.
+	 * 7 days, since we invalidate the cache when the file is changed.
 	 */
 	protected const STAT_CACHE_TTL = 604800;
-
-	/**
-	 * @TELEPEDIA CHANGE
-	 * How many HEAD requests doGetFileStatMulti() may have in flight at any given time
-	 */
-	protected const STAT_CONCURRENCY = 10;
 
 	/**
 	 * Cache used in isSecure(). Avoids extra requests to doesObjectExist().
@@ -131,7 +124,9 @@ class AmazonS3FileBackend extends FileBackendStore {
 	public function __construct( array $config ) {
 		global $wgAWSCredentials, $wgAWSRegion, $wgAWSUseHTTPS;
 
-		parent::__construct( $config );
+		// MediaWiki defaults to off, so we explicitly pass "explicit" here to avoid
+		// falling back to sending requests individually
+		parent::__construct( $config + [ 'parallelize' => 'explicit' ] );
 
 		$this->encryption = (bool)( $config['awsEncryption'] ?? false );
 		$useHTTPS = $this->encryption ? true : (bool)( $config['awsHttps'] ?? $wgAWSUseHTTPS );
@@ -259,7 +254,7 @@ class AmazonS3FileBackend extends FileBackendStore {
 	 * @see getBucketAndObject
 	 */
 	protected function findContainer( $container ) {
-		if ( empty( $this->containerPaths[$container] ) ) {
+		if ( $container === null || empty( $this->containerPaths[$container] ) ) {
 			$this->logger->warning(
 				'S3FileBackend: findContainer(): trying to use unknown container {container}' .
 				' (not in $wgAWSRepoZones), known containers: {paths}',
@@ -642,17 +637,14 @@ class AmazonS3FileBackend extends FileBackendStore {
 	/**
 	 * Obtain metadata of several S3 objects at once.
 	 *
-	 * S3 has no batch equivalent of HEAD, but the requests don't depend on each other, so we send
-	 * them concurrently instead of one after another which is a huge waste of time
+	 * S3 has no batch equivalent of HEAD, so we send up to $params['concurrency'] requests in parallel.
 	 *
 	 * @param array $params
-	 * @return array Map of storage path to a stat array
+	 * @return array Map of storage path to stat array, false (file doesn't exist) or null (unknown).
 	 */
 	protected function doGetFileStatMulti( array $params ) {
 		$stats = [];
 		$cacheKeys = [];
-		$toFetch = [];
-
 		foreach ( $params['srcs'] as $src ) {
 			$cacheKeys[$src] = $this->getStatCacheKey( $src );
 		}
@@ -660,8 +652,9 @@ class AmazonS3FileBackend extends FileBackendStore {
 		// do one trip to the cache instead of one per path
 		$cached = $cacheKeys ? $this->statCache->getMulti( array_values( $cacheKeys ) ) : [];
 
-		foreach ( $params['srcs'] as $src ) {
-			$result = $cached[$cacheKeys[$src]] ?? false;
+		$commands = [];
+		foreach ( $cacheKeys as $src => $cacheKey ) {
+			$result = $cached[$cacheKey] ?? false;
 			if ( $result !== false ) {
 				// 0 is only used by the cache. MediaWiki expects false to be returned.
 				$stats[$src] = ( $result === 0 ) ? false : $result;
@@ -675,94 +668,91 @@ class AmazonS3FileBackend extends FileBackendStore {
 				continue;
 			}
 
-			$toFetch[$src] = [ $bucket, $key ];
+			$commands[$src] = $this->getClient()->getCommand( 'HeadObject', [
+				'Bucket' => $bucket,
+				'Key' => $key
+			] );
 		}
 
-		if ( $toFetch === [] ) {
+		if ( !$commands ) {
 			return $stats;
 		}
 
 		$this->logger->debug(
-			'S3FileBackend: doGetFileStatMulti(): obtaining information about {count} object(s): {keys}',
+			'S3FileBackend: doGetFileStatMulti(): obtaining information about {count} S3 object(s): {paths}',
 			[
-				'count' => count( $toFetch ),
-				'keys' => implode( ', ', array_keys( $toFetch ) )
+				'count' => count( $commands ),
+				'paths' => implode( ', ', array_keys( $commands ) )
 			]
 		);
 
-		$concurrency = max( (int)( $params['concurrency'] ?? 1 ), self::STAT_CONCURRENCY );
-
+		$concurrency = max( 1, (int)( $params['concurrency'] ?? 1 ) );
 		$profiling = new AmazonS3ProfilingAssist(
-			'HEAD of ' . count( $toFetch ) . " S3 object(s), up to $concurrency at a time" );
+			'HEAD of ' . count( $commands ) . " S3 object(s), up to $concurrency at a time" );
 
 		// Note: we don't use runWithExceptionHandling() here for two reasons:
 		// 1) we don't need NotFound errors logged (these are not errors, because doGetFileStat
 		// is meant to be used for "does this file exist" checks),
 		// 2) if the bucket doesn't exist, there is no point in repeating this operation
 		// after creating it, because the result will still be "file not found".
-		foreach ( array_chunk( $toFetch, $concurrency, true ) as $chunk ) {
-			$promises = [];
-			foreach ( $chunk as $src => [ $bucket, $key ] ) {
-				$promises[$src] = $this->getClient()->headObjectAsync( [
-					'Bucket' => $bucket,
-					'Key' => $key
-				] );
-			}
+		$outcomes = CommandPool::batch( $this->getClient(), array_values( $commands ), [
+			'concurrency' => $concurrency
+		] );
+		$profiling->log();
 
-			foreach ( PromiseUtils::settle( $promises )->wait() as $src => $outcome ) {
-				$stats[$src] = $this->statFromHeadOutcome( $cacheKeys[$src], $outcome );
+		foreach ( array_keys( $commands ) as $index => $src ) {
+			$stat = $this->getStatFromHeadOutcome( $outcomes[$index] );
+			$stats[$src] = $stat;
+
+			if ( $stat !== null ) {
+				// If the file doesn't exist, this fact must be cached too.
+				// Cached value must be different from "false" (which is used for "not cached yet" situation),
+				// so that we wouldn't be rechecking "does the file exist?" every time.
+				$this->statCache->set( $cacheKeys[$src], $stat ?: 0, self::STAT_CACHE_TTL );
 			}
 		}
-
-		$profiling->log();
 
 		return $stats;
 	}
 
 	/**
-	 * Turn the outcome of one headObjectAsync() request into a stat array, caching it in statCache.
-	 * @param string $cacheKey Key in statCache that corresponds to this object.
-	 * @param array $outcome element of the array returned by PromiseUtils::settle().
-	 * @return array|false Stat array, or false if there is no such.
+	 * Convert the outcome of one HeadObject request into the format expected from doGetFileStat().
+	 * @param ResultInterface|Throwable $outcome Result (if successful) or the reason of failure.
+	 * @return array|false|null Stat array, false (file doesn't exist) or null (unknown due to an error).
 	 *
+	 * @phan-return array{mtime:string,size:int,etag:string,sha1:string}|false|null
 	 */
-	private function statFromHeadOutcome( $cacheKey, array $outcome ) {
-		if ( $outcome['state'] !== PromiseInterface::FULFILLED ) {
-			$reason = $outcome['reason'];
+	private function getStatFromHeadOutcome( $outcome ) {
+		if ( $outcome instanceof ResultInterface ) {
+			return [
+				'mtime' => wfTimestamp( TS_MW, $outcome['LastModified'] ),
+				'size' => (int)$outcome['ContentLength'],
+				'etag' => $outcome['Etag'],
+				// @phan-suppress-next-line PhanTypeMismatchDimFetch - false positive
+				'sha1' => $outcome['Metadata']['sha1base36'] ?? ''
+			];
+		}
 
-			if ( !( $reason instanceof S3Exception ) ) {
-				throw $reason instanceof Throwable ? $reason : new RuntimeException(
-					'S3 HEAD request failed: ' . get_debug_type( $reason ) );
-			}
-
-			if ( $reason->getAwsErrorCode() != 'NotFound' ) {
-				$this->logException( $reason, __METHOD__ );
-
-				// delib not cached as this may be a temporary error and we don't
-				// want to hide the existence of the file unless it actually doesn't exist
+		if ( $outcome instanceof S3Exception ) {
+			if ( $outcome->getStatusCode() === 404 ) {
 				return false;
 			}
 
-			// File doesn't exist. This fact must be cached.
-			// Cached value must be different from "false" (which is used for "not cached yet" situation),
-			// so that we wouldn't be rechecking "does the file exist?" every time.
-			$this->statCache->set( $cacheKey, 0, self::STAT_CACHE_TTL );
-
-			return false;
+			$this->logException( $outcome, __METHOD__ );
+		} else {
+			// Not an S3 error
+			$this->logger->error(
+				'S3FileBackend: exception {exception} in {func}: {errorMessage}',
+				[
+					'exception' => get_class( $outcome ),
+					'func' => __METHOD__,
+					'errorMessage' => $outcome->getMessage()
+				]
+			);
 		}
 
-		$res = $outcome['value'];
-		$stat = [
-			'mtime' => wfTimestamp( TS_MW, $res['LastModified'] ),
-			'size' => (int)$res['ContentLength'],
-			'etag' => $res['Etag'],
-			// @phan-suppress-next-line PhanTypeMismatchDimFetch - false positive
-			'sha1' => $res['Metadata']['sha1base36'] ?? ''
-		];
-
-		$this->statCache->set( $cacheKey, $stat, self::STAT_CACHE_TTL );
-
-		return $stat;
+		// We don't know if the file exists or not. This must not be cached: the error may be temporary.
+		return null;
 	}
 
 	/**
