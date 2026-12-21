@@ -151,6 +151,14 @@ This can happen if some settings are missing. Make sure that `$wgAWSRegion` is s
 
 # Non-standard configuration
 
+## Number of parallel requests
+
+When MediaWiki needs information about many files at once, up to 50 requests are sent to S3 in parallel. This limit can be changed in LocalSettings.php. For example, to set the limit to 20:
+
+```php
+$wgFileBackends['s3']['concurrency'] = 20;
+```
+
 ## Using another S3-compatible service (not Amazon S3 itself)
 
 You can use non-Amazon software that supports S3 API (such as Apache CloudStack, Digital Ocean, etc.) instead of Amazon S3 itself. To enable this, add the following lines to LocalSettings.php:
